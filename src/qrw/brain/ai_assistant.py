@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import json
 import os
+import time
+import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from pydantic import BaseModel, Field
 
 from qrw.brain.fastexpr.validator import FastExprValidator
+from qrw.config import load_dotenv_if_present
 from qrw.domain.models import Hypothesis
 from qrw.storage.duckdb_store import DuckDBStore
 
@@ -28,47 +31,130 @@ class ProposalBatch(BaseModel):
     candidates: list[ProposedCandidate]
 
 
+def extract_json_object(raw: str) -> str:
+    """Strip markdown fences if an LLM wraps JSON inside ```json ... ```."""
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        return text[start : end + 1]
+    return text
+
+
+def mask_secret(secret: str) -> str:
+    if len(secret) <= 8:
+        return "***" if secret else "(empty)"
+    return f"{secret[:4]}...{secret[-4:]}"
+
+
 class OpenAICompatibleLLM:
     def __init__(
         self,
         api_key: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
-        timeout_s: float = 30.0,
+        timeout_s: float = 45.0,
     ) -> None:
-        self.api_key = api_key or os.environ.get("QRW_LLM_API_KEY", "")
+        load_dotenv_if_present()
         self.base_url = (
             base_url or os.environ.get("QRW_LLM_BASE_URL", "https://api.openai.com/v1")
         ).rstrip("/")
         self.model = model or os.environ.get("QRW_LLM_MODEL", "gpt-4o-mini")
+        raw_key = api_key if api_key is not None else os.environ.get("QRW_LLM_API_KEY", "")
+        if not raw_key and ("localhost" in self.base_url or "127.0.0.1" in self.base_url):
+            raw_key = "ollama"
+        self.api_key = raw_key
         self.timeout_s = timeout_s
 
-    def complete_json(self, system_prompt: str, user_prompt: str) -> str:
-        if not self.api_key:
-            raise RuntimeError("Missing QRW_LLM_API_KEY for OpenAICompatibleLLM")
-        body = json.dumps(
-            {
-                "model": self.model,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
+    def _post_vertex_express(self, system_prompt: str, user_prompt: str) -> str:
+        url = (
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/"
+            f"{self.model}:generateContent?key={self.api_key}"
+        )
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {
                 "temperature": 0.3,
-            }
-        ).encode("utf-8")
+                "responseMimeType": "application/json",
+            },
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                data: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:400]
+            raise RuntimeError(f"Vertex Express HTTP {exc.code}: {detail}") from None
+        text = str(data["candidates"][0]["content"]["parts"][0]["text"])
+        return extract_json_object(text)
+
+    def _post_chat(
+        self, system_prompt: str, user_prompt: str, use_json_mode: bool
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.3,
+        }
+        if use_json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=body,
             headers={
                 "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) qrw/0.1",
                 "Authorization": f"Bearer {self.api_key}",
             },
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return str(data["choices"][0]["message"]["content"])
+            parsed: dict[str, object] = json.loads(resp.read().decode("utf-8"))
+            return parsed
+
+    def complete_json(self, system_prompt: str, user_prompt: str) -> str:
+        if not self.api_key:
+            raise RuntimeError(
+                "Missing QRW_LLM_API_KEY. Create a .env file from .env.example and set your key."
+            )
+        if self.api_key.startswith("AQ."):
+            return self._post_vertex_express(system_prompt, user_prompt)
+        try:
+            data = self._post_chat(system_prompt, user_prompt, use_json_mode=True)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400:
+                try:
+                    data = self._post_chat(system_prompt, user_prompt, use_json_mode=False)
+                except urllib.error.HTTPError as exc2:
+                    detail = exc2.read().decode("utf-8", errors="replace")[:400]
+                    raise RuntimeError(f"LLM HTTP {exc2.code}: {detail}") from None
+            else:
+                detail = exc.read().decode("utf-8", errors="replace")[:400]
+                raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from None
+
+        choices = data["choices"]
+        if not isinstance(choices, list) or not choices:
+            raise RuntimeError(f"Unexpected LLM response structure: {data}")
+        message = choices[0]["message"]
+        return extract_json_object(str(message["content"]))
 
 
 class DeterministicOpenMomLLM:
@@ -114,38 +200,54 @@ class AcceptedCandidate:
     warnings: tuple[str, ...]
 
 
-def propose_validated_candidates(
+@dataclass(frozen=True)
+class ProposalReport:
+    accepted: list[AcceptedCandidate]
+    rejected_notes: list[str]
+    attempts: int
+    latency_ms: float
+
+
+def propose_with_report(
     store: DuckDBStore,
     llm: LLMProvider,
     hypothesis: Hypothesis,
     validator: FastExprValidator | None = None,
     max_retries: int = 2,
-) -> tuple[list[AcceptedCandidate], list[str]]:
+    n_candidates: int = 3,
+) -> ProposalReport:
+    t0 = time.perf_counter()
     val = validator or FastExprValidator()
     store.upsert_hypothesis(hypothesis)
 
     novel_fields = store.list_novel_fields(min_coverage=0.7, max_alpha_count=150000)
     field_hint = ", ".join(f[0] for f in novel_fields[:15]) or "open, high, low, close, vwap"
+    ops_hint = ", ".join(sorted(val.operators.keys()))
 
     system_prompt = (
-        "You are a quantitative researcher writing valid WorldQuant BRAIN FASTEXPR formulas. "
-        'Return strict JSON: {"candidates": [{"economic_intuition": ..., "fastexpr": ..., '
-        '"expected_turnover_note": ...}]}. Avoid look-ahead and avoid overly deep trees.'
+        "You are a quantitative researcher writing WorldQuant BRAIN FASTEXPR formulas.\n"
+        "Return ONLY valid JSON with key 'candidates': a list of objects having keys "
+        "'economic_intuition', 'fastexpr', 'expected_turnover_note'.\n"
+        f"Allowed operators ONLY: {ops_hint}.\n"
+        f"Allowed fields: {field_hint}.\n"
+        f"Constraints: AST depth <= {val.max_depth}, numeric params <= {val.max_numeric_params}. "
+        "For trade_when(cond, expr, exit), use -1 (not 0) to hold positions."
     )
     user_prompt = (
         f"Hypothesis family: {hypothesis.family_name}\n"
         f"Rationale: {hypothesis.rationale}\n"
-        f"Allowed high-coverage fields: {field_hint}\n"
-        "Generate 3 concise cross-sectional expressions."
+        f"Generate {n_candidates} distinct, economically grounded cross-sectional formulas."
     )
 
     accepted: list[AcceptedCandidate] = []
     rejected_notes: list[str] = []
     feedback = ""
+    attempts = 0
 
     for attempt in range(max_retries + 1):
+        attempts = attempt + 1
         prompt = user_prompt if not feedback else f"{user_prompt}\nFix prior errors:\n{feedback}"
-        raw_json = llm.complete_json(system_prompt, prompt)
+        raw_json = extract_json_object(llm.complete_json(system_prompt, prompt))
         batch = ProposalBatch.model_validate_json(raw_json)
         attempt_errors: list[str] = []
 
@@ -183,4 +285,21 @@ def propose_validated_candidates(
             break
         feedback = "\n".join(attempt_errors)
 
-    return accepted, rejected_notes
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    return ProposalReport(
+        accepted=accepted,
+        rejected_notes=rejected_notes,
+        attempts=attempts,
+        latency_ms=latency_ms,
+    )
+
+
+def propose_validated_candidates(
+    store: DuckDBStore,
+    llm: LLMProvider,
+    hypothesis: Hypothesis,
+    validator: FastExprValidator | None = None,
+    max_retries: int = 2,
+) -> tuple[list[AcceptedCandidate], list[str]]:
+    rep = propose_with_report(store, llm, hypothesis, validator=validator, max_retries=max_retries)
+    return rep.accepted, rep.rejected_notes

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import sys
 import uuid
 from pathlib import Path
 from typing import Annotated
@@ -13,7 +15,8 @@ from qrw.brain.ai_assistant import (
     DeterministicOpenMomLLM,
     LLMProvider,
     OpenAICompatibleLLM,
-    propose_validated_candidates,
+    mask_secret,
+    propose_with_report,
 )
 from qrw.brain.catalog_sync import import_catalog_json, seed_starter_catalog
 from qrw.brain.client_adapter import (
@@ -30,6 +33,20 @@ from qrw.mt5.strategies.open_momentum import OpenMomentumConfig
 from qrw.mt5.walk_forward import run_open_momentum_walk_forward
 from qrw.storage.duckdb_store import DuckDBStore
 
+
+def _configure_console_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _safe_text(text: str) -> str:
+    for ch in ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2212"):
+        text = text.replace(ch, "-")
+    return text
+
+
+_configure_console_utf8()
 app = typer.Typer(help="Quant Research Workbench CLI")
 
 DbPathOpt = Annotated[Path, typer.Option("--db", help="DuckDB database path")]
@@ -233,12 +250,16 @@ def brain_propose(
         family_name=family,
         rationale=rationale,
     )
-    accepted, rejected = propose_validated_candidates(store, llm, hyp)
-    typer.echo(f"Accepted={len(accepted)} | Rejected_or_Dup={len(rejected)}")
-    for c in accepted:
+    rep = propose_with_report(store, llm, hyp)
+    typer.echo(
+        f"Accepted={len(rep.accepted)} | Rejected_or_Dup={len(rep.rejected_notes)} | "
+        f"Attempts={rep.attempts} | Latency={rep.latency_ms:.0f}ms"
+    )
+    for c in rep.accepted:
         typer.echo(f"  + [{c.candidate_id}] {c.raw_expression}")
-    for note in rejected:
-        typer.echo(f"  - {note}")
+        typer.echo(f"    rationale: {_safe_text(c.economic_intuition)}")
+    for note in rep.rejected_notes:
+        typer.echo(f"  - {_safe_text(note)}")
 
 
 @app.command("report")
@@ -305,6 +326,29 @@ def brain_simulate(
             f"[{status}] {cid} SR={res.sharpe:.2f} "
             f"Fit={res.fitness:.2f} DSR={dsr.deflated_sharpe_prob:.3f}"
         )
+
+
+@app.command("llm-check")
+def llm_check() -> None:
+    """Verify .env LLM configuration and structured JSON connectivity."""
+    import json
+    import time
+
+    llm = OpenAICompatibleLLM()
+    typer.echo(f"Base URL : {llm.base_url}")
+    typer.echo(f"Model    : {llm.model}")
+    typer.echo(f"API Key  : {mask_secret(llm.api_key)}")
+    if not llm.api_key:
+        typer.echo("ERROR: Copy .env.example to .env and set QRW_LLM_API_KEY.", err=True)
+        raise typer.Exit(code=1)
+    t0 = time.perf_counter()
+    raw = llm.complete_json(
+        "Return strict JSON only.",
+        'Return exactly {"status": "ok", "ready": true}',
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    parsed = json.loads(raw)
+    typer.echo(f"LLM OK ({ms:.0f}ms): {parsed}")
 
 
 @app.command("info")
