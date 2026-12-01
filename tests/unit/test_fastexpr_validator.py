@@ -34,3 +34,17 @@ def test_enforces_complexity_limits() -> None:
     assert not report.is_valid
     assert any("AST depth" in e for e in report.errors)
     assert any("Numeric parameter count" in e for e in report.errors)
+
+
+def test_rejects_unit_mismatch_and_bad_group_arg() -> None:
+    val = FastExprValidator()
+    r_unit = val.validate("ts_decay_linear(-ts_zscore(log(volume + 1), 10), 8)")
+    assert not r_unit.is_valid
+    assert any("Incompatible units" in e for e in r_unit.errors)
+
+    r_grp = val.validate("ts_decay_linear(-group_zscore((close - vwap), 10), 8)")
+    assert not r_grp.is_valid
+    assert any("group field" in e for e in r_grp.errors)
+
+    r_ok = val.validate("group_neutralize(ts_decay_linear(-rank(volume / adv20 + 1), 8), sector)")
+    assert r_ok.is_valid

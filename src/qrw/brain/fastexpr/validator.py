@@ -18,6 +18,55 @@ from qrw.brain.fastexpr.ast_nodes import (
 from qrw.brain.fastexpr.canonicalizer import canonical_ast_hash, canonicalize_str
 from qrw.brain.fastexpr.parser import FastExprSyntaxError, parse_fastexpr
 
+PRICE_FIELDS = frozenset({"open", "high", "low", "close", "vwap"})
+SHARE_FIELDS = frozenset({"volume", "adv20"})
+DIMLESS_FIELDS = frozenset({"returns", "split"})
+GROUP_FIELDS = frozenset({"sector", "subindustry", "industry", "country", "market"})
+
+GROUP_OPS = frozenset({"group_neutralize", "group_rank", "group_zscore"})
+TS_WINDOW_OPS = frozenset(
+    {
+        "ts_delta",
+        "ts_delay",
+        "ts_mean",
+        "ts_sum",
+        "ts_std_dev",
+        "ts_zscore",
+        "ts_rank",
+        "ts_min",
+        "ts_max",
+        "ts_decay_linear",
+    }
+)
+DIMLESS_OUTPUT_OPS = frozenset(
+    {
+        "rank",
+        "zscore",
+        "ts_rank",
+        "ts_zscore",
+        "ts_corr",
+        "group_rank",
+        "group_zscore",
+        "sign",
+    }
+)
+UNIT_PRESERVING_OPS = frozenset(
+    {
+        "ts_mean",
+        "ts_sum",
+        "ts_delta",
+        "ts_delay",
+        "ts_std_dev",
+        "ts_min",
+        "ts_max",
+        "ts_decay_linear",
+        "winsorize",
+        "abs",
+        "group_neutralize",
+        "scale",
+    }
+)
+
 
 @dataclass(frozen=True)
 class OperatorSpec:
@@ -78,6 +127,7 @@ class ValidationReport:
 class FastExprValidator:
     operators: dict[str, OperatorSpec] = field(default_factory=lambda: dict(DEFAULT_OPERATORS))
     allowed_fields: frozenset[str] | None = None
+    group_fields: frozenset[str] = GROUP_FIELDS
     max_depth: int = 8
     max_numeric_params: int = 6
 
@@ -113,6 +163,55 @@ class FastExprValidator:
             fields_used=tuple(sorted(fields)),
         )
 
+    def _infer_unit(self, node: ExprNode, errors: list[str]) -> str:
+        if isinstance(node, NumberLiteral):
+            return "DIMLESS"
+        if isinstance(node, StringLiteral):
+            return "UNKNOWN"
+        if isinstance(node, FieldRef):
+            if node.name in PRICE_FIELDS:
+                return "PRICE"
+            if node.name in SHARE_FIELDS:
+                return "SHARE"
+            if node.name in DIMLESS_FIELDS:
+                return "DIMLESS"
+            if node.name in self.group_fields:
+                return "GROUP"
+            return "UNKNOWN"
+        if isinstance(node, UnaryOp):
+            return self._infer_unit(node.operand, errors)
+        if isinstance(node, BinaryOp):
+            u_left = self._infer_unit(node.left, errors)
+            u_right = self._infer_unit(node.right, errors)
+            if node.op in ("+", "-"):
+                if u_left != "UNKNOWN" and u_right != "UNKNOWN" and u_left != u_right:
+                    errors.append(f"Incompatible units for '{node.op}': {u_left} vs {u_right}")
+                return u_left if u_left != "UNKNOWN" else u_right
+            if node.op == "*":
+                if u_left == "DIMLESS":
+                    return u_right
+                if u_right == "DIMLESS":
+                    return u_left
+                return "UNKNOWN"
+            if node.op == "/":
+                if u_left != "UNKNOWN" and u_left == u_right:
+                    return "DIMLESS"
+                if u_right == "DIMLESS":
+                    return u_left
+                return "UNKNOWN"
+            return "UNKNOWN"
+        if isinstance(node, (CompareOp, LogicalOp)):
+            return "DIMLESS"
+        if isinstance(node, TernaryOp):
+            return self._infer_unit(node.if_true, errors)
+        if node.name in DIMLESS_OUTPUT_OPS:
+            return "DIMLESS"
+        if node.name in UNIT_PRESERVING_OPS and node.pos_args:
+            return self._infer_unit(node.pos_args[0], errors)
+        if node.name == "trade_when" and len(node.pos_args) >= 2:
+            return self._infer_unit(node.pos_args[1], errors)
+        return "UNKNOWN"
+
     def _walk(
         self,
         node: ExprNode,
@@ -130,7 +229,16 @@ class FastExprValidator:
         if isinstance(node, UnaryOp):
             self._walk(node.operand, errors, warnings, fields)
             return
-        if isinstance(node, (BinaryOp, CompareOp, LogicalOp)):
+        if isinstance(node, BinaryOp):
+            self._walk(node.left, errors, warnings, fields)
+            self._walk(node.right, errors, warnings, fields)
+            if node.op in ("+", "-"):
+                u_l = self._infer_unit(node.left, [])
+                u_r = self._infer_unit(node.right, [])
+                if u_l != "UNKNOWN" and u_r != "UNKNOWN" and u_l != u_r:
+                    errors.append(f"Incompatible units for '{node.op}': {u_l} vs {u_r}")
+            return
+        if isinstance(node, (CompareOp, LogicalOp)):
             self._walk(node.left, errors, warnings, fields)
             self._walk(node.right, errors, warnings, fields)
             return
@@ -153,6 +261,19 @@ class FastExprValidator:
             for kw in node.kw_args:
                 if kw.name not in spec.allowed_kwargs:
                     errors.append(f"Operator '{node.name}' does not accept kwarg '{kw.name}'")
+
+        if node.name in GROUP_OPS and len(node.pos_args) >= 2:
+            grp = node.pos_args[1]
+            if not isinstance(grp, FieldRef) or grp.name not in self.group_fields:
+                errors.append(
+                    f"Operator '{node.name}' expects a group field "
+                    f"(e.g. sector, subindustry) as arg 2"
+                )
+
+        if node.name in TS_WINDOW_OPS and len(node.pos_args) >= 2:
+            win = node.pos_args[1]
+            if not isinstance(win, NumberLiteral) or "." in win.value or float(win.value) <= 0:
+                errors.append(f"Operator '{node.name}' expects a positive integer window as arg 2")
 
         if node.name == "trade_when" and len(node.pos_args) == 3:
             third = node.pos_args[2]
