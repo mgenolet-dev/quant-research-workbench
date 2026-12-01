@@ -351,6 +351,19 @@ def llm_check() -> None:
     typer.echo(f"LLM OK ({ms:.0f}ms): {parsed}")
 
 
+@app.command("brain-check")
+def brain_check() -> None:
+    """Verify WorldQuant BRAIN session cookie without running simulations."""
+    client = OptionalLiveBrainRunner()
+    if not client.cookie:
+        typer.echo("ERROR: QRW_BRAIN_COOKIE is not set in .env.", err=True)
+        raise typer.Exit(code=1)
+    auth = client.check_auth()
+    user_info = auth.get("user", {})
+    uid = user_info.get("id", "unknown") if isinstance(user_info, dict) else "unknown"
+    typer.echo(f"BRAIN Session OK -> user_id={uid}")
+
+
 @app.command("info")
 def info() -> None:
     """Show workbench status."""

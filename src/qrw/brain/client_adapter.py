@@ -1,10 +1,15 @@
 from __future__ import annotations
 
-import importlib
+import json
+import os
 import random
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from typing import Any, Protocol
+
+from qrw.config import load_dotenv_if_present
 
 
 @dataclass(frozen=True)
@@ -61,40 +66,119 @@ class DryRunBrainRunner:
 
 
 class OptionalLiveBrainRunner:
-    """Lazy adapter around brain-login-and-sim for human-in-the-loop sessions."""
+    """Direct REST adapter for api.worldquantbrain.com using browser session cookie."""
+
+    BASE_URL = "https://api.worldquantbrain.com"
+
+    def __init__(self, cookie: str | None = None, poll_timeout_s: float = 180.0) -> None:
+        load_dotenv_if_present()
+        raw = cookie if cookie is not None else os.environ.get("QRW_BRAIN_COOKIE", "")
+        raw = raw.strip()
+        if raw and "=" not in raw:
+            raw = f"t={raw}"
+        self.cookie = raw
+        self.poll_timeout_s = poll_timeout_s
+
+    def _request_json(
+        self, method: str, url_or_path: str, payload: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        if not self.cookie:
+            raise RuntimeError(
+                "Missing QRW_BRAIN_COOKIE in .env. Run 'qrw brain-check' for setup steps."
+            )
+        url = url_or_path if url_or_path.startswith("http") else f"{self.BASE_URL}{url_or_path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Cookie": self.cookie,
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) qrw/0.1",
+            },
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30.0) as resp:
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                raw_body = resp.read().decode("utf-8").strip()
+                parsed: dict[str, Any] = json.loads(raw_body) if raw_body else {}
+                return parsed, hdrs
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"BRAIN HTTP {exc.code}: {detail}") from None
+
+    def check_auth(self) -> dict[str, Any]:
+        body, _ = self._request_json("GET", "/authentication")
+        return body
 
     def simulate_batch(self, expressions: list[str], cfg: BrainSimConfig) -> list[BrainSimResult]:
-        try:
-            mod: Any = importlib.import_module("brain_login_and_sim")
-        except ImportError as exc:
-            raise RuntimeError(
-                "Optional package 'brain-login-and-sim' is not installed. "
-                "Install it separately for live sessions or use --dry-run."
-            ) from exc
+        results: list[BrainSimResult] = []
+        for expr in expressions:
+            payload: dict[str, Any] = {
+                "type": "REGULAR",
+                "settings": {
+                    "instrumentType": "EQUITY",
+                    "region": cfg.region,
+                    "universe": cfg.universe,
+                    "delay": cfg.delay,
+                    "decay": cfg.decay,
+                    "neutralization": cfg.neutralization,
+                    "truncation": 0.08,
+                    "pasteurization": "ON",
+                    "unitHandling": "VERIFY",
+                    "nanHandling": "OFF",
+                    "language": "FASTEXPR",
+                    "visualization": False,
+                },
+                "regular": expr,
+            }
+            _, hdrs = self._request_json("POST", "/simulations", payload)
+            loc = hdrs.get("location")
+            if not loc:
+                raise RuntimeError("BRAIN did not return simulation Location header")
 
-        client = mod.BrainClient()
-        raw_results = client.simulate_batch(
-            expressions,
-            region=cfg.region,
-            universe=cfg.universe,
-            delay=cfg.delay,
-            decay=cfg.decay,
-            neutralization=cfg.neutralization,
-            max_concurrent=3,
-        )
-        return [
-            BrainSimResult(
-                expression=str(r.get("expression", "")),
-                sharpe=float(r.get("sharpe", 0.0)),
-                fitness=float(r.get("fitness", 0.0)),
-                turnover=float(r.get("turnover", 0.0)),
-                returns_ann=float(r.get("returns", 0.0)),
-                max_drawdown=float(r.get("drawdown", 0.0)),
-                self_corr=float(r.get("self_corr", 0.0)),
-                status="live_ok",
+            deadline = time.monotonic() + self.poll_timeout_s
+            sim_data: dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                sim_data, poll_hdrs = self._request_json("GET", loc)
+                if "alpha" in sim_data or sim_data.get("status") in ("COMPLETE", "ERROR"):
+                    break
+                wait_s = float(poll_hdrs.get("retry-after", "2.5"))
+                time.sleep(max(1.5, min(wait_s, 10.0)))
+
+            alpha_id = sim_data.get("alpha")
+            if not alpha_id:
+                results.append(
+                    BrainSimResult(
+                        expression=expr,
+                        sharpe=0.0,
+                        fitness=0.0,
+                        turnover=0.0,
+                        returns_ann=0.0,
+                        max_drawdown=0.0,
+                        self_corr=0.0,
+                        status=str(sim_data.get("status", "timeout_or_error")),
+                    )
+                )
+                continue
+
+            alpha_data, _ = self._request_json("GET", f"/alphas/{alpha_id}")
+            is_stats = alpha_data.get("is", {})
+            results.append(
+                BrainSimResult(
+                    expression=expr,
+                    sharpe=float(is_stats.get("sharpe", 0.0)),
+                    fitness=float(is_stats.get("fitness", 0.0)),
+                    turnover=float(is_stats.get("turnover", 0.0)),
+                    returns_ann=float(is_stats.get("returns", 0.0)),
+                    max_drawdown=float(is_stats.get("drawdown", 0.0)),
+                    self_corr=0.0,
+                    status=f"live_alpha:{alpha_id}",
+                )
             )
-            for r in raw_results
-        ]
+        return results
 
 
 class RateLimitedBrainRunner:
