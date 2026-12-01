@@ -74,6 +74,12 @@ class DuckDBStore:
         with duckdb.connect(str(self.db_path)) as conn:
             conn.execute(sql, [hyp.hypothesis_id, hyp.domain, hyp.family_name, hyp.rationale])
 
+    def get_candidate_id_by_hash(self, canonical_hash: str) -> str | None:
+        sql = "SELECT candidate_id FROM candidates WHERE canonical_ast_hash = ? LIMIT 1"
+        with duckdb.connect(str(self.db_path)) as conn:
+            row = conn.execute(sql, [canonical_hash]).fetchone()
+            return str(row[0]) if row else None
+
     def has_canonical_hash(self, canonical_hash: str) -> bool:
         sql = "SELECT 1 FROM candidates WHERE canonical_ast_hash = ? LIMIT 1"
         with duckdb.connect(str(self.db_path)) as conn:

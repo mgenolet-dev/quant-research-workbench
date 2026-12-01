@@ -392,16 +392,18 @@ def brain_log(
         )
     )
     c_hash = rep.canonical_hash or hashlib.sha256(expr.encode("utf-8")).hexdigest()
-    c_id = f"cand_{c_hash[:10]}"
-    store.upsert_candidate(
-        candidate_id=c_id,
-        hypothesis_id=h_id,
-        raw_expression=expr,
-        canonical_ast_hash=c_hash,
-        ast_depth=rep.depth or 1,
-        param_count=rep.param_count or 1,
-        source="human_brain_ui",
-    )
+    existing_id = store.get_candidate_id_by_hash(c_hash)
+    c_id = existing_id or f"cand_{c_hash[:10]}"
+    if existing_id is None:
+        store.upsert_candidate(
+            candidate_id=c_id,
+            hypothesis_id=h_id,
+            raw_expression=expr,
+            canonical_ast_hash=c_hash,
+            ast_depth=rep.depth or 1,
+            param_count=rep.param_count or 1,
+            source="human_brain_ui",
+        )
     trials = store.count_family_trials(family) + 1
     dsr = estimate_brain_dsr(sharpe, trial_count=trials)
     store.record_run(
