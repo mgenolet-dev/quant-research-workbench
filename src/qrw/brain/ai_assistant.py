@@ -221,7 +221,9 @@ def propose_with_report(
     store.upsert_hypothesis(hypothesis)
 
     novel_fields = store.list_novel_fields(min_coverage=0.7, max_alpha_count=150000)
-    field_hint = ", ".join(f[0] for f in novel_fields[:15]) or "open, high, low, close, vwap"
+    core = "open, high, low, close, vwap, volume, adv20, returns, sector, industry, subindustry"
+    novel = ", ".join(f[0] for f in novel_fields[:14])
+    field_hint = f"{core}, {novel}" if novel else core
     ops_hint = ", ".join(sorted(val.operators.keys()))
 
     system_prompt = (
