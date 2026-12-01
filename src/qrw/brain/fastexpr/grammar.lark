@@ -1,0 +1,39 @@
+?start: expr
+?expr: ternary_expr
+?ternary_expr: or_expr "?" expr ":" expr -> ternary
+             | or_expr
+?or_expr: or_expr "||" and_expr          -> logical_or
+        | and_expr
+?and_expr: and_expr "&&" comp_expr       -> logical_and
+         | comp_expr
+?comp_expr: add_expr COMP_OP add_expr    -> compare
+          | add_expr
+?add_expr: add_expr PLUS mul_expr        -> add
+         | add_expr MINUS mul_expr       -> sub
+         | mul_expr
+?mul_expr: mul_expr MUL_OP pow_expr      -> binop
+         | pow_expr
+?pow_expr: unary_expr "^" pow_expr       -> power
+         | unary_expr
+?unary_expr: MINUS unary_expr            -> neg
+           | BANG unary_expr             -> logical_not
+           | atom
+?atom: NAME "(" [arg_list] ")"           -> func_call
+     | NUMBER                            -> number
+     | STRING                            -> string
+     | NAME                              -> field
+     | "(" expr ")"
+arg_list: arg ("," arg)*
+?arg: NAME "=" expr                      -> kwarg
+    | expr                               -> posarg
+
+PLUS: "+"
+MINUS: "-"
+BANG: "!"
+COMP_OP: "<=" | ">=" | "==" | "!=" | "<" | ">"
+MUL_OP: "*" | "/"
+NAME: /[a-zA-Z_][a-zA-Z0-9_]*/
+NUMBER: /\d+(\.\d+)?([eE][+-]?\d+)?/
+STRING: /"[^"]*"|'[^']*'/
+%import common.WS
+%ignore WS
