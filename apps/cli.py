@@ -364,6 +364,64 @@ def brain_check() -> None:
     typer.echo(f"BRAIN Session OK -> user_id={uid}")
 
 
+@app.command("brain-log")
+def brain_log(
+    expr: Annotated[str, typer.Option("--expr")],
+    family: Annotated[str, typer.Option("--family")],
+    sharpe: Annotated[float, typer.Option("--sharpe")],
+    fitness: Annotated[float, typer.Option("--fitness")],
+    turnover: Annotated[float, typer.Option("--turnover")],
+    returns: Annotated[float, typer.Option("--returns")] = 0.0,
+    drawdown: Annotated[float, typer.Option("--drawdown")] = 0.0,
+    status: Annotated[str, typer.Option("--status")] = "needs_improvement",
+    db_path: DbPathOpt = Path("data/local/qrw.duckdb"),
+) -> None:
+    """Log an actual WorldQuant BRAIN simulation result into DuckDB for AI feedback."""
+    from qrw.analytics.overfitting import estimate_brain_dsr
+
+    store = DuckDBStore(db_path)
+    store.init_schema()
+    rep = FastExprValidator().validate(expr)
+    h_id = f"hyp_{family}"
+    store.upsert_hypothesis(
+        Hypothesis(
+            hypothesis_id=h_id,
+            domain="brain_cross_sectional",
+            family_name=family,
+            rationale=f"Empirical BRAIN web UI evaluation ({family}).",
+        )
+    )
+    c_hash = rep.canonical_hash or hashlib.sha256(expr.encode("utf-8")).hexdigest()
+    c_id = f"cand_{c_hash[:10]}"
+    store.upsert_candidate(
+        candidate_id=c_id,
+        hypothesis_id=h_id,
+        raw_expression=expr,
+        canonical_ast_hash=c_hash,
+        ast_depth=rep.depth or 1,
+        param_count=rep.param_count or 1,
+        source="human_brain_ui",
+    )
+    trials = store.count_family_trials(family) + 1
+    dsr = estimate_brain_dsr(sharpe, trial_count=trials)
+    store.record_run(
+        run_id=f"run_{uuid.uuid4().hex[:12]}",
+        candidate_id=c_id,
+        engine="brain_real_ui",
+        universe_or_symbol="USA_TOP3000_D1",
+        sharpe=sharpe,
+        fitness=fitness,
+        turnover=turnover,
+        returns_ann=returns,
+        max_drawdown=drawdown,
+        trial_count_at_run=trials,
+        deflated_sharpe_prob=dsr.deflated_sharpe_prob,
+        status=status,
+        raw_payload={"source": "manual_web_ui"},
+    )
+    typer.echo(f"Logged real BRAIN result [{status}] SR={sharpe:.2f} Fit={fitness:.2f}")
+
+
 @app.command("info")
 def info() -> None:
     """Show workbench status."""

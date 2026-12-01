@@ -227,3 +227,24 @@ class DuckDBStore:
         with duckdb.connect(str(self.db_path)) as conn:
             rows = conn.execute(sql, [domain, limit]).fetchall()
             return [(str(r[0]), str(r[1]), str(r[2])) for r in rows]
+
+    def recent_brain_feedback(
+        self, limit: int = 8
+    ) -> list[tuple[str, str, float, float, float, str]]:
+        sql = """
+        SELECT h.family_name, c.raw_expression,
+               COALESCE(r.sharpe, 0.0), COALESCE(r.fitness, 0.0),
+               COALESCE(r.turnover, 0.0), r.status
+        FROM experiment_runs r
+        JOIN candidates c ON r.candidate_id = c.candidate_id
+        JOIN hypotheses h ON c.hypothesis_id = h.hypothesis_id
+        WHERE r.engine IN ('brain_real_ui', 'brain_live')
+        ORDER BY r.executed_at DESC
+        LIMIT ?
+        """
+        with duckdb.connect(str(self.db_path)) as conn:
+            rows = conn.execute(sql, [limit]).fetchall()
+            return [
+                (str(r[0]), str(r[1]), float(r[2]), float(r[3]), float(r[4]), str(r[5]))
+                for r in rows
+            ]

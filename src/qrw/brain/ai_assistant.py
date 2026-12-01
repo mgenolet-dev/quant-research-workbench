@@ -235,10 +235,22 @@ def propose_with_report(
         f"Constraints: AST depth <= {val.max_depth}, numeric params <= {val.max_numeric_params}. "
         "For trade_when(cond, expr, exit), use -1 (not 0) to hold positions."
     )
+    fb_rows = store.recent_brain_feedback(limit=6)
+    fb_lines = [
+        f"- {fam} | SR={sr:.2f} Fit={fit:.2f} Turn={trn:.1%} [{st}] -> {expr}"
+        for fam, expr, sr, fit, trn, st in fb_rows
+    ]
+    fb_block = (
+        "\nRecent REAL BRAIN feedback (learn from failures, avoid repeating):\n"
+        + "\n".join(fb_lines)
+        if fb_lines
+        else ""
+    )
     user_prompt = (
         f"Hypothesis family: {hypothesis.family_name}\n"
         f"Rationale: {hypothesis.rationale}\n"
         f"Generate {n_candidates} distinct, economically grounded cross-sectional formulas."
+        f"{fb_block}"
     )
 
     accepted: list[AcceptedCandidate] = []
